@@ -1,0 +1,14 @@
+alias,customer
+retailer a,Retailer A
+retailer a hq,Retailer A
+retailer b,Retailer B
+retailer c,Retailer C
+retailer d,Retailer D
+marketplace x,Marketplace X
+mkt x,Marketplace X
+marketplace y,Marketplace Y
+pharmacy chain p,Pharmacy Chain P
+pharmacy chain p national,Pharmacy Chain P
+pharmacy chain q,Pharmacy Chain Q
+pharmacy chain r,Pharmacy Chain R
+web shop,Web Shop
