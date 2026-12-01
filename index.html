@@ -5,35 +5,236 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Analytics Dashboard Demo</title>
 <style>
-  body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 720px; padding: 0 1rem; }
-  .row { margin: 1rem 0; }
-  .bar { height: 14px; background: #4c6ef5; border-radius: 3px; }
-  .bar.out { background: #20c997; }
-  small { color: #666; }
-  table { border-collapse: collapse; width: 100%; }
-  th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid #ddd; font-variant-numeric: tabular-nums; }
+  :root { --bg:#f7f8fa; --card:#fff; --fg:#1d2330; --muted:#5b6475; --line:#d9dde5; --accent:#2b5fd9;
+          --sellin:#3b6fd4; --sellout:#0f8f6b; --target:#b7791f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#12151c; --card:#1b1f29; --fg:#e8ebf2; --muted:#a2abbd; --line:#323948; --accent:#7aa2f7;
+            --sellin:#7aa2f7; --sellout:#3ddc97; --target:#f6c453; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.45 system-ui, sans-serif; }
+  main { max-width:1100px; margin:0 auto; padding:16px; }
+  h1 { font-size:1.4rem; margin:0 0 4px; } h2 { font-size:1.1rem; margin:20px 0 8px; }
+  p, small { color:var(--muted); margin:4px 0; }
+  .filters { display:flex; flex-wrap:wrap; gap:12px 16px; align-items:center; background:var(--card);
+             border:1px solid var(--line); border-radius:8px; padding:10px 12px; margin:12px 0; }
+  label { display:flex; gap:6px; align-items:center; }
+  select, input[type=search], button { font:inherit; color:var(--fg); background:var(--bg); border:1px solid var(--line);
+             border-radius:6px; padding:5px 8px; }
+  button { cursor:pointer; }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  [role=tablist] { display:flex; flex-wrap:wrap; gap:4px; border-bottom:1px solid var(--line); }
+  [role=tab] { border:1px solid transparent; border-bottom:none; border-radius:6px 6px 0 0; background:none; }
+  [role=tab][aria-selected=true] { background:var(--card); border-color:var(--line); font-weight:600; color:var(--accent); }
+  [role=tabpanel] { background:var(--card); border:1px solid var(--line); border-top:none; padding:12px; min-height:200px; }
+  .scroll { overflow-x:auto; } .scroll:focus-visible { outline-offset:0; }
+  table { border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums; }
+  caption { text-align:left; color:var(--muted); padding:4px 0; }
+  th, td { text-align:right; padding:5px 8px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th:first-child, td:first-child, td.l, th.l { text-align:left; }
+  td.l { white-space:normal; }
+  .tiles { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:8px; }
+  .tile { border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+  .tile b { display:block; font-size:1.25rem; } .tile span { color:var(--muted); font-size:.85rem; }
+  .bar { height:10px; border-radius:3px; margin:2px 0; } .bar.in { background:var(--sellin); } .bar.out { background:var(--sellout); }
+  .bars { min-width:140px; width:30%; } .barrow { display:flex; align-items:center; gap:8px; margin:6px 0; }
+  .barrow .name { width:130px; flex:none; } .barrow .stack { flex:1; }
+  svg { width:100%; height:auto; max-height:260px; } svg text { fill:var(--muted); font-size:11px; }
+  .legend span { margin-right:14px; } .legend i { display:inline-block; width:12px; height:3px; margin-right:4px; vertical-align:middle; }
+  .empty { padding:16px; border:1px dashed var(--line); border-radius:8px; color:var(--muted); }
+  .neg { color:#c0392b; }
+  @media (max-width:600px) { .barrow .name { width:90px; } .bars { display:none; } }
 </style>
 </head>
 <body>
-<h1>Sell-in vs sell-out by channel</h1>
-<p><small>Synthetic data. Bars are scaled to the largest value.</small></p>
-<div id="chart">Loading...</div>
-<h2>Feeds</h2>
-<p><small>Each customer is read from one period type. Sell-in stops at the customer's last sell-out month.</small></p>
-<table id="feeds"><tr><th>Channel</th><th>Customer</th><th>Feed</th><th>As of</th></tr></table>
+<main>
+<h1>Sell-in vs sell-out</h1>
+<p>Synthetic data for a fictional manufacturer. <span id="asof"></span></p>
+
+<form class="filters" id="filters" aria-label="Filters" onsubmit="return false">
+  <label>Period <select id="period"><option value="ytd">Year to date</option><option value="month">Latest complete month</option>
+    <option value="mtd">Month to date</option></select></label>
+  <label><input type="checkbox" id="include_direct" checked> Direct channel</label>
+  <label><input type="checkbox" id="include_aggregator" checked> Aggregator source</label>
+  <label>Brand <select id="brand"><option value="">All</option></select></label>
+  <label>Area <select id="area"><option value="">All</option></select></label>
+  <button type="button" id="refresh">Refresh data</button>
+  <small id="status" role="status"></small>
+</form>
+
+<div role="tablist" aria-label="Sections" id="tabs"></div>
+<div role="tabpanel" id="panel" tabindex="0"></div>
+</main>
 <script>
-fetch("/api/summary").then(r => r.json()).then(rows => {
-  const max = Math.max(...rows.map(r => Math.max(r.sell_in, r.sell_out, r.target)));
-  document.getElementById("chart").innerHTML = rows.map(r => `
-    <div class="row"><b>${r.channel}</b>
-      <small>sell-through ${(r.sell_through * 100).toFixed(0)}% | target attainment ${(r.target_attainment * 100).toFixed(0)}%</small>
-      <div class="bar" style="width:${r.sell_in / max * 100}%"></div>
-      <div class="bar out" style="width:${r.sell_out / max * 100}%"></div>
-    </div>`).join("");
+const TABS = ["Overview", "Channels", "Customers", "Areas", "Products", "Promotion program", "Stores", "Data sources", "Known issues"];
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const num = v => v == null ? "-" : Number(v).toLocaleString("en-US");
+const pct = v => v == null ? "-" : (v * 100).toFixed(1) + "%";
+const delta = v => v == null ? "-" : `<span class="${v < 0 ? "neg" : ""}">${v > 0 ? "+" : ""}${(v * 100).toFixed(1)}%</span>`;
+let meta = null, current = 0;
+
+function query(extra = {}) {
+  const p = new URLSearchParams({period: $("period").value, include_direct: $("include_direct").checked,
+    include_aggregator: $("include_aggregator").checked, ...extra});
+  for (const k of ["brand", "area"]) if ($(k).value) p.set(k, $(k).value);
+  return p.toString();
+}
+const api = (path, extra) => fetch(`/api/${path}${path.includes("?") ? "&" : "?"}${query(extra)}`).then(r => r.ok ? r.json() : Promise.reject(r.status));
+const plain = path => fetch("/api/" + path).then(r => r.ok ? r.json() : Promise.reject(r.status));
+
+// cols: [header, fn(row) -> html, left-aligned?]
+function table(caption, cols, rows) {
+  if (!rows.length) return `<div class="empty">No rows for these filters.</div>`;
+  const head = cols.map(c => `<th scope="col"${c[2] ? ' class="l"' : ""}>${esc(c[0])}</th>`).join("");
+  const body = rows.map(r => "<tr>" + cols.map((c, i) => i === 0 ? `<th scope="row" class="l">${c[1](r)}</th>` : `<td${c[2] ? ' class="l"' : ""}>${c[1](r)}</td>`).join("") + "</tr>").join("");
+  return `<div class="scroll" tabindex="0" role="region" aria-label="${esc(caption)}"><table><caption>${esc(caption)}</caption><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
+function bars(rows, keyName = "key") {
+  const max = Math.max(1, ...rows.map(r => Math.max(r.sell_in || 0, r.sell_out || 0)));
+  return rows.map(r => `<div class="barrow"><span class="name">${esc(r[keyName])}</span><span class="stack">
+    <div class="bar in" style="width:${(r.sell_in || 0) / max * 100}%"></div>
+    <div class="bar out" style="width:${(r.sell_out || 0) / max * 100}%"></div></span></div>`).join("")
+    + `<p class="legend"><span><i style="background:var(--sellin)"></i>Sell-in</span><span><i style="background:var(--sellout)"></i>Sell-out</span></p>`;
+}
+
+function line(labels, series, title) {
+  const W = 640, H = 220, L = 52, B = 24, T = 10, R = 8;
+  const all = series.flatMap(s => s.values).filter(v => v != null);
+  const max = Math.max(1, ...all), n = Math.max(1, labels.length - 1);
+  const x = i => L + (W - L - R) * i / n, y = v => T + (H - T - B) * (1 - v / max);
+  const paths = series.map(s => {
+    const pts = s.values.map((v, i) => v == null ? null : `${x(i).toFixed(1)},${y(v).toFixed(1)}`).filter(Boolean).join(" ");
+    return `<polyline fill="none" stroke="${s.color}" stroke-width="2" ${s.dash ? 'stroke-dasharray="5 4"' : ""} points="${pts}"/>`;
+  }).join("");
+  const ticks = [0, .5, 1].map(f => `<text x="${L - 6}" y="${y(max * f) + 4}" text-anchor="end">${num(Math.round(max * f))}</text>
+    <line x1="${L}" x2="${W - R}" y1="${y(max * f)}" y2="${y(max * f)}" stroke="var(--line)"/>`).join("");
+  const xl = labels.map((l, i) => i % Math.ceil(labels.length / 8) === 0 ? `<text x="${x(i)}" y="${H - 6}" text-anchor="middle">${esc(l)}</text>` : "").join("");
+  const legend = series.map(s => `<span><i style="background:${s.color}"></i>${esc(s.name)}</span>`).join("");
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(title)}">${ticks}${xl}${paths}</svg><p class="legend">${legend}</p>`;
+}
+
+const metricCols = [["Sell-in", r => num(r.sell_in)], ["Sell-in covered", r => num(r.sellin_covered)], ["Sell-out", r => num(r.sell_out)],
+  ["Coverage", r => pct(r.coverage)], ["Sell-through", r => pct(r.sell_through)], ["Target", r => num(r.target)],
+  ["Attainment", r => pct(r.attainment)], ["vs last month", r => delta(r.vs_last_month)]];
+const paceCols = () => $("period").value === "mtd" ? [["Landing", r => num(r.landing)], ["Landing vs target", r => pct(r.landing_attainment)]] : [];
+
+const RENDER = {
+  async Overview() {
+    const d = await api("overview"), t = d.total;
+    const tile = (label, v) => `<div class="tile"><b>${v}</b><span>${label}</span></div>`;
+    const tiles = [tile("Sell-in", num(t.sell_in)), tile("Sell-out", num(t.sell_out)), tile("Coverage of sell-in", pct(t.coverage)),
+      tile("Sell-through", pct(t.sell_through)), tile("Target", num(t.target)), tile("Attainment", pct(t.attainment)),
+      tile("Sell-out vs last month", delta(t.vs_last_month))];
+    if ($("period").value === "mtd") tiles.push(tile("Landing estimate", num(t.landing)), tile("Landing vs target", pct(t.landing_attainment)));
+    const tr = d.trend, labels = tr.map(r => r.key.slice(0, 7));
+    return `<div class="tiles">${tiles.join("")}</div><h2>Monthly trend (complete months)</h2>`
+      + line(labels, [{name: "Sell-in", color: "var(--sellin)", values: tr.map(r => r.sell_in)},
+        {name: "Sell-out", color: "var(--sellout)", values: tr.map(r => r.sell_out)},
+        {name: "Target", color: "var(--target)", dash: true, values: tr.map(r => r.target)}], "Sell-in, sell-out and target by month")
+      + table("Monthly trend", [["Month", r => esc(r.key.slice(0, 7))], ["Sell-in", r => num(r.sell_in)], ["Sell-out", r => num(r.sell_out)],
+        ["Target", r => num(r.target)], ["Attainment", r => pct(r.attainment)]], tr);
+  },
+  async Channels() {
+    const rows = await api("channels");
+    return bars(rows) + table("By channel", [["Channel", r => esc(r.key), true], ...metricCols, ...paceCols()], rows);
+  },
+  async Customers() {
+    const [rows, cov] = await Promise.all([api("customers"), api("coverage")]);
+    const by = Object.fromEntries(cov.customers.map(c => [c.customer, c]));
+    const m = rows.rows.map(r => ({...r, ...(by[r.key] || {})}));
+    const tr = rows.transfers.map(t => `<tr><th scope="row" class="l">${esc(t.from_customer)}</th><td class="l">${esc(t.to_customer)}</td><td>${num(t.value)}</td><td>${t.months}</td></tr>`).join("");
+    return table("By customer (no target: it has no customer split)", [["Customer", r => esc(r.key), true],
+      ["Channel", r => esc(r.channel), true], ["Reports sell-out", r => r.in_sellout ? "yes" : "no", true], ["Feed", r => esc(r.feed_type || "-"), true],
+      ["Source", r => esc(r.source || "-"), true], ["As of", r => esc(r.as_of_date || "-"), true], ...metricCols.slice(0, 5),
+      ["YTD sell-out", r => num(r.ytd_sell_out)], ["MTD sell-out", r => num(r.mtd_sell_out)], ...paceCols()], m)
+      + `<h2>Stock transfers</h2><p>Netted from the sender's sell-out. Sell-in is untouched.</p><div class="scroll" tabindex="0" role="region" aria-label="Stock transfers"><table><caption>Transfers between customers</caption><thead><tr><th scope="col" class="l">From</th><th scope="col" class="l">To</th><th scope="col">Value</th><th scope="col">Months</th></tr></thead><tbody>${tr}</tbody></table></div>`;
+  },
+  async Areas() {
+    const rows = await api("areas");
+    return bars(rows) + table("By area", [["Area", r => esc(r.key), true], ...metricCols, ...paceCols()], rows);
+  },
+  async Products() {
+    const cat = $("category")?.value || "", cust = $("pcust")?.value || "";
+    const [p, c] = await Promise.all([api("products", cat ? {category: cat} : {}),
+      api("products/by-customer", {...(cat ? {category: cat} : {}), ...(cust ? {customer: cust} : {})})]);
+    const cats = meta.categories.map(x => `<option${x === cat ? " selected" : ""}>${esc(x)}</option>`).join("");
+    const tops = c.top_customers.map(x => `<option${x === cust ? " selected" : ""}>${esc(x)}</option>`).join("");
+    return `<label>Category <select id="category"><option value="">All</option>${cats}</select></label>`
+      + (p.message ? `<div class="empty">${esc(p.message)}</div>` : table("Product ranking (complete months)", [["Product", r => `${r.rank}. ${esc(r.name)}`, true],
+        ["Code", r => esc(r.product_code), true], ["Brand", r => esc(r.brand), true], ["Category", r => esc(r.category), true], ["Format", r => esc(r.format), true],
+        ["Sell-in covered", r => num(r.sellin_covered)], ["Sell-out", r => num(r.sellout)], ["Share", r => pct(r.share)], ["Sell-through", r => pct(r.sell_through)]], p.rows))
+      + `<h2>Products by customer</h2><label>Top customer <select id="pcust"><option value="">Choose</option>${tops}</select></label>`
+      + (c.message ? `<div class="empty">${esc(c.message)}</div>` : table("Products for " + cust, [["Product", r => esc(r.name), true], ["Code", r => esc(r.product_code), true],
+        ["Sell-in covered", r => num(r.sellin_covered)], ["Sell-out", r => num(r.sellout)]], c.rows));
+  },
+  async "Promotion program"() {
+    const [st, dl] = await Promise.all([plain("program/stores"), plain("program/daily")]);
+    return `<p>A set of stores with date windows and targets; sell-out is summed inside each window.</p>`
+      + line(dl.map(r => r.date.slice(5)), [{name: "Daily sell-out, all program stores", color: "var(--sellout)", values: dl.map(r => r.sell_out)}], "Daily program sell-out, last 90 days")
+      + table("Program stores", [["Store", r => esc(r.name), true], ["Customer", r => esc(r.customer), true], ["Area", r => esc(r.area), true],
+        ["Window start", r => esc(r.window_start), true], ["Window end", r => esc(r.window_end), true], ["Target", r => num(r.target)],
+        ["Sell-out in window", r => num(r.sell_out)], ["Attainment", r => pct(r.attainment)]], st);
+  },
+  async Stores() {
+    const text = $("sq")?.value || "";
+    const [counts, found] = await Promise.all([plain("stores/counts"), plain("stores?q=" + encodeURIComponent(text) + "&limit=15")]);
+    const months = [...new Set(counts.map(r => r.month))].sort(), cust = [...new Set(counts.map(r => r.customer))].sort();
+    const cell = {}; counts.forEach(r => cell[r.customer + r.month] = r.stores);
+    const rows = cust.map(c => ({key: c, channel: counts.find(r => r.customer === c).channel}));
+    return `<p>Distinct stores per month. Distinct counts do not add across months.</p>`
+      + table("Stores per month", [["Customer", r => esc(r.key), true], ...months.map(m => [m.slice(5, 7), r => num(cell[r.key + m])])], rows)
+      + `<h2>Store search</h2><label>Search <input type="search" id="sq" value="${esc(text)}" placeholder="name, id or city"></label>`
+      + table("Matching stores", [["Store", r => esc(r.name), true], ["Id", r => esc(r.store_id), true], ["Customer", r => esc(r.customer), true],
+        ["Channel", r => esc(r.channel), true], ["Area", r => esc(r.area), true], ["City", r => esc(r.city), true]], found);
+  },
+  async "Data sources"() {
+    const rows = await plain("sources");
+    return `<p>Per channel and customer: what was received and whether the dashboard reads it.</p>` + table("Lineage", [["Channel", r => esc(r.channel), true],
+      ["Customer", r => esc(r.customer), true], ["Source", r => esc(r.source), true], ["Period type", r => esc(r.period_type), true], ["Rows", r => num(r.row_count)],
+      ["Total value", r => num(r.total_value)], ["First day", r => esc(r.first_day), true], ["Last day", r => esc(r.last_day), true],
+      ["Rows used", r => num(r.rows_used)], ["Used", r => r.used ? "yes" : "no", true]], rows);
+  },
+  async "Known issues"() {
+    const rows = await plain("issues");
+    return table("Known issues", [["Issue", r => esc(r.issue), true], ["Detail", r => esc(r.detail), true]], rows);
+  },
+};
+
+async function show(i) {
+  current = i;
+  [...$("tabs").children].forEach((b, k) => { b.setAttribute("aria-selected", k === i); b.tabIndex = k === i ? 0 : -1; });
+  $("panel").setAttribute("aria-labelledby", "tab" + i);
+  $("panel").innerHTML = "Loading...";
+  try { $("panel").innerHTML = await RENDER[TABS[i]](); }
+  catch (e) { $("panel").innerHTML = `<div class="empty">Could not load this section (${esc(e)}).</div>`; }
+}
+
+$("tabs").innerHTML = TABS.map((t, i) => `<button role="tab" id="tab${i}" aria-selected="false" aria-controls="panel">${t}</button>`).join("");
+$("tabs").addEventListener("click", e => { const i = [...$("tabs").children].indexOf(e.target); if (i >= 0) show(i); });
+$("tabs").addEventListener("keydown", e => {
+  const d = {ArrowRight: 1, ArrowLeft: -1}[e.key];
+  if (d) { const i = (current + d + TABS.length) % TABS.length; show(i).then(() => $("tab" + i).focus()); }
 });
-fetch("/api/feeds").then(r => r.json()).then(rows => {
-  document.getElementById("feeds").insertAdjacentHTML("beforeend", rows.map(r =>
-    `<tr><td>${r.channel}</td><td>${r.customer}</td><td>${r.feed_type}</td><td>${r.as_of_month}</td></tr>`).join(""));
+$("filters").addEventListener("change", () => show(current));
+$("panel").addEventListener("change", e => { if (["category", "pcust"].includes(e.target.id)) show(current); });
+$("panel").addEventListener("input", e => {
+  if (e.target.id !== "sq") return;
+  clearTimeout(window.sqTimer);
+  window.sqTimer = setTimeout(async () => { await show(current); $("sq").focus(); $("sq").setSelectionRange(1e6, 1e6); }, 250);
+});
+$("refresh").addEventListener("click", async () => {
+  $("status").textContent = "Refreshing...";
+  try { const r = await fetch("/api/refresh", {method: "POST"}).then(x => x.json());
+        $("status").textContent = `Rebuilt: ${num(r.rows.fact)} fact rows.`; show(current); }
+  catch (e) { $("status").textContent = "Refresh failed."; }
+});
+
+plain("meta").then(m => {
+  meta = m;
+  $("asof").textContent = `Report date ${m.report_date}; latest complete month ${m.last_complete.slice(0, 7)}.`;
+  for (const [id, list] of [["brand", m.brands], ["area", m.areas]]) $(id).insertAdjacentHTML("beforeend", list.map(x => `<option>${esc(x)}</option>`).join(""));
+  show(0);
 });
 </script>
 </body>
