@@ -1,99 +1,145 @@
-"""CSV -> DuckDB feed rules -> FastAPI JSON -> one static HTML page.  Run: uvicorn app:app --port 8000
-
-Rules: one feed type per customer (the period type holding the most value), gap months read from the other
-type only where the feed has no data, and sell-in cut at each customer's sell-out as-of month.
-"""
+"""FastAPI routes over model.py and queries.py, with a small TTL cache.  Run: uvicorn app:app --port 8000"""
 import csv
-import functools
+import threading
+import time
 from pathlib import Path
 
-import duckdb
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 
+import model
+import queries as q
+
 HERE = Path(__file__).parent
-D = HERE / "data"
+TTL_SECONDS = 300
 app = FastAPI(title="Analytics dashboard demo")
+_lock = threading.Lock()
+_state = {"con": None, "meta": None}
+_cache = {}
 
 
-@functools.cache
-def build():
-    con = duckdb.connect()
-    for n in ("sellout", "sellin", "target"):
-        con.execute(f"CREATE VIEW {n} AS SELECT * FROM read_csv_auto('{(D / (n + '.csv')).as_posix()}')")
-    con.execute("""CREATE TABLE monthly AS
-        SELECT channel, customer, period_type, date_trunc('month', period_start::DATE)::DATE AS month, SUM(value) AS value
-        FROM sellout GROUP BY ALL""")
-    con.execute("""CREATE TABLE feed AS
-        SELECT channel, customer, period_type AS feed_type FROM monthly
-        GROUP BY channel, customer, period_type
-        QUALIFY ROW_NUMBER() OVER (PARTITION BY channel, customer ORDER BY SUM(value) DESC) = 1""")
-    # shortcut: assumes two period types; with three, a gap month could match two non-feed types
-    con.execute("""CREATE TABLE sellout_month AS
-        SELECT m.channel, m.customer, m.month, m.value
-        FROM monthly m JOIN feed f USING (channel, customer)
-        WHERE m.period_type = f.feed_type
-           OR NOT EXISTS (SELECT 1 FROM monthly k WHERE k.channel = m.channel AND k.customer = m.customer
-                          AND k.period_type = f.feed_type AND k.month = m.month)""")
-    con.execute("""CREATE TABLE last_seen AS SELECT channel, customer, MAX(month) AS as_of_month FROM sellout_month GROUP BY ALL""")
-    con.execute("""CREATE TABLE fact AS
-        SELECT i.channel, i.customer, i.month, i.value AS sell_in, COALESCE(o.value, 0) AS sell_out
-        FROM (SELECT channel, customer, month::DATE AS month, value FROM sellin) i
-        JOIN last_seen a ON a.channel = i.channel AND a.customer = i.customer AND i.month <= a.as_of_month
-        LEFT JOIN sellout_month o ON o.channel = i.channel AND o.customer = i.customer AND o.month = i.month""")
-    return con
+def con():
+    """A cursor on the current model, built on first use.  Cursors are safe across request threads."""
+    with _lock:
+        if _state["con"] is None:
+            _state["con"] = model.build()
+            _state["meta"] = q.meta(_state["con"].cursor())
+        return _state["con"].cursor()
 
 
-def query(sql):
-    cur = build().execute(sql)
-    cols = [c[0] for c in cur.description]
-    return [dict(zip(cols, row)) for row in cur.fetchall()]
-
-
-def summary():
-    return query("""
-        SELECT f.channel, SUM(f.sell_in) AS sell_in, SUM(f.sell_out) AS sell_out,
-               ANY_VALUE(t.target) AS target,
-               ROUND(SUM(f.sell_out) * 1.0 / SUM(f.sell_in), 3)::DOUBLE AS sell_through,
-               ROUND(SUM(f.sell_in) * 1.0 / ANY_VALUE(t.target), 3)::DOUBLE AS target_attainment
-        FROM fact f
-        JOIN (SELECT channel, SUM(value) AS target FROM target
-              WHERE month::DATE <= (SELECT MAX(month) FROM fact) GROUP BY channel) t USING (channel)
-        GROUP BY f.channel ORDER BY f.channel""")
-
-
-def feeds():
-    return query("""SELECT f.channel, f.customer, f.feed_type, a.as_of_month::VARCHAR AS as_of_month
-                              FROM feed f JOIN last_seen a USING (channel, customer) ORDER BY 1, 2""")
-
-
-def reconcile(rows, reference, threshold=0.001):
-    """Fail loudly when a channel's sell-out drifts from an independent reference total."""
-    for r in rows:
-        ref = reference[r["channel"]]
-        if abs(r["sell_out"] - ref) / ref > threshold:
-            raise ValueError(f"{r['channel']}: sell-out {r['sell_out']} vs reference {ref}")
+def cached(name, key, fn):
+    """Cache by endpoint and every parameter that changes a result (Params.key() plus extras)."""
+    full = (name, *key)
+    hit = _cache.get(full)
+    if hit and time.monotonic() - hit[0] < TTL_SECONDS:
+        return hit[1]
+    value = fn(con())
+    _cache[full] = (time.monotonic(), value)
+    return value
 
 
 def load_reference():
-    with open(D / "reference_totals.csv", newline="") as f:
+    with open(model.DATA / "reference_totals.csv", newline="") as f:
         return {r["channel"]: float(r["sell_out"]) for r in csv.DictReader(f)}
 
 
-@app.get("/api/summary")
-def api_summary():
-    return summary()
+def params(period: str = "ytd", include_direct: bool = True, include_aggregator: bool = True,
+           brand: str | None = None, area: str | None = None):
+    con()  # makes sure the filter options are loaded
+    m, brand, area = _state["meta"], brand or None, area or None
+    for name, value, allowed in (("period", period, m["periods"]), ("brand", brand, m["brands"] + [None]),
+                                 ("area", area, m["areas"] + [None])):
+        if value not in allowed:
+            raise HTTPException(422, f"unknown {name}: {value}")
+    return q.Params(period, include_direct, include_aggregator, brand, area)
 
 
-@app.get("/api/feeds")
-def api_feeds():
-    return feeds()
+@app.get("/api/meta")
+def api_meta():
+    con()
+    return _state["meta"]
+
+
+@app.get("/api/overview")
+def api_overview(p: q.Params = Depends(params)):
+    return cached("overview", p.key(), lambda c: q.overview(c, p))
+
+
+@app.get("/api/channels")
+def api_channels(p: q.Params = Depends(params)):
+    return cached("channels", p.key(), lambda c: q.breakdown(c, p, "channel"))
+
+
+@app.get("/api/customers")
+def api_customers(p: q.Params = Depends(params)):
+    return cached("customers", p.key(), lambda c: {"rows": q.customers(c, p), "transfers": q.transfers(c)})
+
+
+@app.get("/api/areas")
+def api_areas(p: q.Params = Depends(params)):
+    return cached("areas", p.key(), lambda c: q.breakdown(c, p, "area"))
+
+
+@app.get("/api/coverage")
+def api_coverage(p: q.Params = Depends(params)):
+    return cached("coverage", p.key(), lambda c: q.coverage(c, p))
+
+
+@app.get("/api/products")
+def api_products(category: str | None = None, p: q.Params = Depends(params)):
+    return cached("products", (*p.key(), category), lambda c: q.products(c, p, category))
+
+
+@app.get("/api/products/by-customer")
+def api_products_by_customer(customer: str | None = None, category: str | None = None, p: q.Params = Depends(params)):
+    return cached("products_by_customer", (*p.key(), category, customer),
+                  lambda c: q.products_by_customer(c, p, category, customer))
+
+
+@app.get("/api/program/stores")
+def api_program_stores():
+    return cached("program_stores", (), q.program_stores)
+
+
+@app.get("/api/program/daily")
+def api_program_daily(store_id: str | None = None):
+    return cached("program_daily", (store_id,), lambda c: q.program_daily(c, store_id))
+
+
+@app.get("/api/stores")
+def api_stores(text: str = Query("", alias="q"), limit: int = 25):
+    return cached("stores", (text, limit), lambda c: q.search_stores(c, text, limit))
+
+
+@app.get("/api/stores/counts")
+def api_store_counts():
+    return cached("store_counts", (), q.store_counts)
+
+
+@app.get("/api/sources")
+def api_sources():
+    return cached("sources", (), q.sources)
+
+
+@app.get("/api/issues")
+def api_issues():
+    return q.KNOWN_ISSUES
 
 
 @app.get("/api/status")
 def api_status():
-    reconcile(summary(), load_reference())
-    return {"reconciled": True}
+    model.reconcile(q.breakdown(con(), q.Params(), "channel"), load_reference())
+    return {"reconciled": True, "channels": len(load_reference())}
+
+
+@app.post("/api/refresh")
+def api_refresh():
+    """Read the CSVs again, rebuild the model, clear the cache, and report row counts."""
+    fresh = model.build()
+    with _lock:
+        _state["con"], _state["meta"] = fresh, q.meta(fresh.cursor())
+        _cache.clear()
+    return {"refreshed": True, "rows": model.row_counts(fresh.cursor())}
 
 
 @app.get("/")
